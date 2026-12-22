@@ -4,7 +4,7 @@ const intro = chapters[0];
 const number = (index: number) => String(index + 1).padStart(2, "0");
 
 export const heroHtml = /* html */ ''
-  + '<section class="lm-story lm-story-v10" data-version="10" aria-label="LEMARK: материал и сферы применения">'
+  + '<section class="lm-story lm-story-v10 lm-story-v11" data-version="11" aria-label="LEMARK: материал и сферы применения">'
   + '<div class="lm-story__stage"><div class="lm-story__media" aria-hidden="true">'
   + '<picture class="lm-story__poster lm-story__poster--current">'
   + '<source media="' + mobileMedia + '" srcset="' + mediaPath(intro.key, true, "jpg") + '">'

@@ -4,7 +4,7 @@ import original from "../src/content/original-home.json";
 import { chapters, mediaPath } from "../src/hero/chapters";
 import { heroHtml } from "../src/hero/markup";
 
-const story = (page: Page) => page.locator(".lm-story-v10");
+const story = (page: Page) => page.locator(".lm-story-v11");
 const video = (page: Page) => story(page).locator("video");
 const choices = (page: Page) => story(page).locator(".lm-story__index > a");
 const cta = (page: Page) => story(page).locator(".lm-story__cta");
@@ -35,7 +35,7 @@ async function ready(page: Page) {
 function requests(page: Page) {
   const net: string[] = [];
   page.on("request", (r) => {
-    if (/\/media\/lemark\/v9\/[^/]+\.mp4$/.test(r.url())) net.push(new URL(r.url()).pathname);
+    if (/\/media\/lemark\/v(?:9|11)\/[^/]+\.mp4$/.test(r.url())) net.push(new URL(r.url()).pathname);
   });
   return () => [...new Set(net)];
 }
@@ -73,9 +73,9 @@ async function mediaReady(page: Page, i: number, mobile: boolean) {
   await expect(cta(page)).toHaveAttribute("href", chapters[i].href);
   const props = await video(page).evaluate((v: HTMLVideoElement) => ({
     muted: v.muted, inline: v.playsInline, paused: v.paused, ready: v.readyState,
-    width: v.videoWidth, height: v.videoHeight, duration: v.duration,
+    width: v.videoWidth, height: v.videoHeight, duration: v.duration, loop: v.loop,
   }));
-  expect(props).toMatchObject({ muted: true, inline: true });
+  expect(props).toMatchObject({ muted: true, inline: true, loop: chapters[i].key === "transport" });
   expect(props.ready).toBeGreaterThanOrEqual(2);
   expect(props.duration).toBeGreaterThan(2);
   expect(mobile ? props.height > props.width : props.width > props.height).toBeTruthy();
@@ -213,6 +213,21 @@ test("direct navigation skips intermediates, continues relative to selection and
   await mediaReady(page, 5, mobile);
   await movement(page, mobile);
   await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(25);
+  // A real swipe has native inertia. Let it settle before programmatically
+  // re-entering the hero to test the separate "Далее" control.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    let previous = window.scrollY;
+    let stableSince = performance.now();
+    const sample = (now: number) => {
+      if (Math.abs(window.scrollY - previous) > 0.1) {
+        previous = window.scrollY;
+        stableSince = now;
+      }
+      if (now - stableSince >= 145) resolve();
+      else requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  }));
   await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
   await page.waitForTimeout(220);
   await atTop(page);
@@ -248,7 +263,7 @@ test("a slow cross-dissolve holds the decoded previous frame before the target a
 test("failed video remains a poster, reduced motion and low-data stay native and never request an MP4", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const net = requests(page);
-  await page.route("**/media/lemark/v9/*.mp4", (route) => route.abort());
+  await page.route("**/media/lemark/{v9,v11}/*.mp4", (route) => route.abort());
   await ready(page);
   await movement(page, mobile);
   await phase(page, "fallback");
@@ -275,7 +290,7 @@ test("exact original page outside the new hero, legacy menu and local form untou
   expect(response.ok()).toBeTruthy();
   expect(html.replace(heroHtml, "<!--LEMARK_HERO-->")
     .replace('href="/hero-v10.css"', 'href="/hero-v3.css"')
-    .replace('src="/hero-v10.js"', 'src="/hero-v3.js"')).toBe(original.html);
+    .replace('src="/hero-v11.js"', 'src="/hero-v3.js"')).toBe(original.html);
   await ready(page);
   const reference = load(original.html);
   for (const selector of [".composition", ".about", ".advantages", ".factory", ".partners", ".contacts-2", ".text-section", "footer"]) {
@@ -313,4 +328,121 @@ test("responsive layout at eight widths, with independent keyboard controls", as
   await chapter(page, 5);
   await page.keyboard.press("Home");
   await chapter(page, 0);
+});
+
+async function wheelBurst(page: Page, pulses: Array<[number, number, number]>) {
+  const pointer = await page.context().newCDPSession(page);
+  await Promise.all(pulses.map(async ([delay, deltaX, deltaY]) => {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return pointer.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 900, y: 600, deltaX, deltaY, pointerType: "mouse" });
+  }));
+  await pointer.detach();
+}
+
+test("precise trackpad: tiny entry, sharp near-diagonal, accelerated and mixed reverse gestures", async ({ page }, info) => {
+  test.skip(info.project.name.includes("mobile"), "Desktop trackpad");
+  await ready(page);
+  await page.evaluate(() => window.scrollTo({ top: 8, behavior: "instant" }));
+  await expect.poll(() => page.evaluate(() => scrollY)).toBe(8);
+  await wheelBurst(page, [[0,0,2],[23,0,2],[47,0,2]]);
+  await mediaReady(page, 0, false);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBe(8);
+
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+  await ready(page);
+  await wheelBurst(page, [[0,17,12],[18,28,18],[36,4,43],[54,2,97],[72,1,114],[90,0,69],[108,0,36]]);
+  await mediaReady(page, 0, false);
+  await atTop(page);
+
+  await page.waitForTimeout(245);
+  // A precision burst crosses legacy aggregate three-step thresholds but stays one chapter.
+  const accelerated: Array<[number, number, number]> = [[0,0.3,1.3],[14,0.7,4.7],[29,1,12.4],[44,1.6,27.8],[58,2,58.4],[71,2.1,137.6],[85,1.5,179.1],[101,0.4,94.2],[115,0,45],[132,0,23]];
+  await wheelBurst(page, accelerated);
+  await mediaReady(page, 1, false);
+  await atTop(page);
+
+  await page.waitForTimeout(245);
+  // A sub-threshold positive prefix does not choose direction over the real reverse.
+  await wheelBurst(page, [[0,0,1.4],[17,0,1.8],[34,0,2.6],[51,0,-19],[68,0,-57],[86,0,-114],[103,0,-140],[120,0,-67],[137,0,-30],[155,0,-12],[176,0,-4]]);
+  await mediaReady(page, 0, false);
+  await atTop(page);
+
+  await clickChoice(page, false, 1);
+  await mediaReady(page, 1, false);
+  const loaded = requests(page);
+  // A second, clearly opposite weak gesture need not wait for the full mouse-inertia gap.
+  await wheelBurst(page, [[0,0,3],[16,0,3],[34,0,3],[51,0,3],[148,0,-3],[163,0,-3],[184,0,-3]]);
+  await mediaReady(page, 1, false);
+  expect(loaded()).toContain(mediaPath("construction", false, "mp4"));
+  await atTop(page);
+});
+
+test("only transport loops continuously, keeping the same cue and respecting visibility and page exit", async ({ page }, info) => {
+  const mobile = info.project.name.includes("mobile");
+  const assetPaths = requests(page);
+  await ready(page);
+  await clickChoice(page, mobile, 5);
+  await mediaReady(page, 5, mobile);
+  await phase(page, "playing");
+  const cue = story(page).locator(".lm-story__hint");
+  const expectedCue = mobile ? "Смахните вверх, чтобы продолжить" : "Прокрутите, чтобы продолжить";
+  await expect(cue).toHaveText(expectedCue);
+  await video(page).evaluate((node: HTMLVideoElement) => {
+    const probe = { node, previous: node.currentTime, wraps: 0, ended: 0 };
+    Object.assign(window, { lemarkTransportProbe: probe });
+    node.addEventListener("timeupdate", () => {
+      if (probe.previous - node.currentTime > 1.5) probe.wraps++;
+      probe.previous = node.currentTime;
+    });
+    node.addEventListener("ended", () => { probe.ended++; });
+  });
+  const result = () => page.evaluate(() => {
+    const probe = (window as unknown as { lemarkTransportProbe: { node: HTMLVideoElement; wraps: number; ended: number } }).lemarkTransportProbe;
+    return {
+      wraps: probe.wraps, ended: probe.ended, same: document.querySelector(".lm-story__video") === probe.node,
+      at: probe.node.currentTime, paused: probe.node.paused, duration: probe.node.duration,
+    };
+  });
+  await expect.poll(async () => (await result()).wraps, { timeout: 14_000 }).toBeGreaterThanOrEqual(2);
+  expect(await result()).toMatchObject({ ended: 0, same: true, paused: false, duration: 4.375 });
+  await expect(cue).toHaveText(expectedCue);
+  await expect(video(page)).toHaveCount(1);
+  expect(assetPaths()).toEqual([mediaPath("transport", mobile, "mp4")]);
+
+  // Simulate the document signal (the browser still executes real HTMLMediaElement pause/play).
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const paused = await result();
+  expect(paused).toMatchObject({ paused: true, same: true });
+  await page.waitForTimeout(240);
+  expect((await result()).at).toBeCloseTo(paused.at, 2);
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, "visibilityState");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await phase(page, "playing");
+  await expect.poll(async () => (await result()).paused).toBeFalsy();
+  expect((await result()).same).toBe(true);
+  await expect(cue).toHaveText(expectedCue);
+
+  await movement(page, mobile);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(25);
+  await page.evaluate(() => window.scrollBy({top:innerHeight,behavior:"instant"}));
+  await expect(video(page)).toHaveCount(0);
+});
+
+test("static transport remains a poster, even when selected directly", async ({ page }, info) => {
+  const mobile = info.project.name.includes("mobile");
+  const assetPaths = requests(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await ready(page);
+  await clickChoice(page, mobile, 5);
+  await chapter(page, 5);
+  await phase(page, "static");
+  await expect.poll(() => story(page).locator(".lm-story__poster--current img").last()
+    .evaluate((img: HTMLImageElement) => img.currentSrc)).toContain(mediaPath("transport", mobile, "jpg"));
+  await expect(video(page)).toHaveCount(0);
+  expect(assetPaths()).toEqual([]);
 });

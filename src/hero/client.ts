@@ -1,6 +1,6 @@
 import { chapters, mediaPath, mobileMedia } from "./chapters";
 
-const root = document.querySelector<HTMLElement>(".lm-story-v10");
+const root = document.querySelector<HTMLElement>(".lm-story-v11");
 if (root) setup(root);
 
 type WheelBurst = {
@@ -10,6 +10,13 @@ type WheelBurst = {
   startIndex: number;
   wasStarted: boolean;
   peek: number;
+  lastSampleAt: number;
+  samples: number;
+  pixel: boolean;
+  precise: boolean;
+  priorPrecision: boolean;
+  coarsePairs: number;
+  shapeChanges: number;
   sum: number;
   peak: number;
   lastMagnitude: number;
@@ -49,11 +56,14 @@ function setup(story: HTMLElement) {
   let active = 0;
   let started = false;
   let video: HTMLVideoElement | null = null;
+  let resumeLoop = false;
   let poster = media.querySelector<HTMLPictureElement>(".lm-story__poster")!;
   let incomingPoster: HTMLPictureElement | null = null;
   let held: HTMLCanvasElement | null = null;
   let copyFade: Animation | null = null;
   let wheel: WheelBurst | null = null;
+  let reversal: WheelBurst | null = null;
+  let precisionUntil = 0;
   let swipe: Swipe | null = null;
   let reenterAt = 0;
   let wasAligned = true;
@@ -67,9 +77,9 @@ function setup(story: HTMLElement) {
   };
   const aligned = () => {
     const delta = story.getBoundingClientRect().top - top();
-    return delta > -5 && delta < 12;
+    return delta > -22 && delta < 14;
   };
-  const available = () => !staticMode() && aligned() && performance.now() >= reenterAt
+  const available = (direction = 0) => !staticMode() && aligned() && (direction > 0 || performance.now() >= reenterAt)
     && !document.querySelector(".menu_opened")
     && (!preloader?.isConnected || preloader.hidden || preloader.style.display === "none" || getComputedStyle(preloader).display === "none");
   const canStep = (direction: number) => !staticMode() && (direction > 0 ? (!started || active < last) : active > 0);
@@ -149,6 +159,7 @@ function setup(story: HTMLElement) {
 
   function discardVideo() {
     delete story.dataset.videoReady;
+    resumeLoop = false;
     if (!video) return;
     const previous = video;
     video = null;
@@ -208,6 +219,7 @@ function setup(story: HTMLElement) {
     node.className = "lm-story__video";
     node.dataset.chapter = chapter.key;
     node.muted = node.defaultMuted = node.playsInline = true;
+    node.loop = chapter.key === "transport";
     node.preload = "auto";
     node.tabIndex = -1;
     node.setAttribute("aria-hidden", "true");
@@ -243,7 +255,13 @@ function setup(story: HTMLElement) {
     setState("loading");
     node.src = path;
     // No seeks. A freshly mounted element starts at frame zero and plays once.
-    void node.play().catch(() => fault(false));
+    void node.play().catch(() => {
+      if (node === video && node.loop && document.visibilityState === "hidden") {
+        resumeLoop = true;
+        return;
+      }
+      fault(false);
+    });
     // Replaying the same chapter still has its own existing fallback poster.
     if (same && !held) poster.classList.add("lm-story__poster--current");
   }
@@ -251,6 +269,7 @@ function setup(story: HTMLElement) {
   function cancelWheel() {
     if (wheel) window.clearTimeout(wheel.timer);
     wheel = null;
+    reversal = null;
   }
 
   function step(direction: number, amount: number, wheelEvent?: WheelEvent, distance = 0, origin = active, hadStarted = started) {
@@ -272,80 +291,159 @@ function setup(story: HTMLElement) {
     return true;
   }
 
+  function timestamp(event: WheelEvent) {
+    const now = performance.now();
+    const relative = event.timeStamp > 1e10 ? event.timeStamp - performance.timeOrigin : event.timeStamp;
+    return Number.isFinite(relative) && relative >= 0 && relative <= now + 5 && now - relative < 1000 ? relative : now;
+  }
+
   function wheelSteps(burst: WheelBurst) {
+    if (burst.precise || (burst.priorPrecision && burst.coarsePairs === 0)) return 1;
     if (burst.peak >= 390 || burst.sum >= 410) return 3;
     if (burst.peak >= 205 || burst.sum >= 220) return 2;
     return 1;
+  }
+
+  function hasIntent(burst: WheelBurst) {
+    return burst.sum >= 8 || (burst.samples >= 2 && burst.sum >= 4);
+  }
+
+  function collect(burst: WheelBurst, px: number, precisionSample: boolean, t: number) {
+    const previous = burst.lastMagnitude;
+    const gap = t - burst.lastSampleAt;
+    const ratio = previous > 0 ? px / previous : 1;
+    if (!precisionSample && px >= 75 && previous >= 75 && ratio >= 0.78 && ratio <= 1.28) burst.coarsePairs++;
+    if (precisionSample) burst.precise = true;
+    if (burst.pixel && !burst.precise && burst.coarsePairs < 2 && gap < 50) {
+      // Precision streams often accelerate and decay rapidly instead of issuing
+      // repeatable, isolated notches. Detect the shape before committing a jump.
+      if (ratio > 1.5 || ratio < 0.68) burst.shapeChanges++;
+      if ((burst.peak >= 160 && ratio < 0.5 && gap < 42) || (Math.max(burst.peak, px) >= 70 && burst.shapeChanges >= 2)) {
+        burst.precise = true;
+      }
+    }
+    if (px < previous) burst.fadingEvents++;
+    else if (px > previous + 2) burst.fadingEvents = 0;
+    burst.lastMagnitude = px;
+    burst.lastSampleAt = t;
+    burst.samples++;
+    burst.sum += px;
+    burst.peak = Math.max(burst.peak, px);
+  }
+
+  function makeWheel(direction: number, t: number, px: number, pixel: boolean, precise: boolean): WheelBurst {
+    return {
+      direction, first: t, last: t, lastSampleAt: t, startIndex: active, wasStarted: started, peek: px >= 85 ? 96 : 72,
+      sum: px, peak: px, samples: 1, pixel, precise, priorPrecision: pixel && t < precisionUntil,
+      coarsePairs: 0, shapeChanges: 0, lastMagnitude: px, fadingEvents: 0,
+      committed: 0, promoted: false, done: false, pass: false, timer: 0,
+    };
   }
 
   function finishWheel(burst: WheelBurst, event?: WheelEvent) {
     if (burst !== wheel || burst.done) return;
     burst.done = true;
     window.clearTimeout(burst.timer);
-    if (!available() || burst.sum < 8) return;
+    if (!available(burst.direction) || !hasIntent(burst)) return;
+    if (burst.precise) precisionUntil = burst.last + 620;
     burst.committed = wheelSteps(burst);
     burst.pass = !step(burst.direction, burst.committed, event, burst.sum, burst.startIndex, burst.wasStarted);
   }
 
   stage.addEventListener("wheel", (event) => {
-    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
-      || Math.abs(event.deltaY) <= Math.abs(event.deltaX) || !available()) return;
-    const t = performance.now();
-    const attuned = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? Math.min(600, innerHeight) : 1;
-    const px = Math.min(800, Math.abs(event.deltaY) * attuned);
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    const y = Math.abs(event.deltaY);
+    const x = Math.abs(event.deltaX);
+    if (!y) return;
     const direction = Math.sign(event.deltaY);
+    const t = timestamp(event);
     const sinceLast = wheel ? t - wheel.last : Infinity;
+    const inPrecisionBurst = wheel?.precise && !wheel.pass && wheel.direction === direction && sinceLast <= 195;
+    // Near-diagonal trackpad onsets often lead into a vertical flick. Keep
+    // genuinely horizontal gestures native; a burst already owned leaks no y offset.
+    if (x > Math.max(2.5, (inPrecisionBurst ? 2.45 : 1.65) * y) || !available(direction)) return;
+    const pixel = event.deltaMode === 0;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? Math.min(600, innerHeight) : 1;
+    const px = Math.min(800, y * unit);
+    const precise = pixel && (Math.abs(y - Math.round(y)) > 0.08 || (x >= 1.8 && x >= y * 0.1));
     const weakTail = wheel && wheel.direction === direction && wheel.fadingEvents >= 2
-      && sinceLast < 315 && t - wheel.first < 1050 && px <= Math.min(24, wheel.lastMagnitude + 2);
-    // Keep falling momentum in the originating burst; never catch an already released burst.
+      && sinceLast < 315 && t - wheel.first < 1050 && px <= Math.min(wheel.precise ? 40 : 24, wheel.lastMagnitude + 2);
+
     if (wheel && (sinceLast <= 195 || weakTail)) {
+      if (!wheel.pass && !wheel.done && wheel.direction !== direction && wheel.sum < 10 && px >= 9) {
+        // A feather-light lead-in has not chosen a direction over a real reverse flick.
+        cancelWheel();
+        if (!event.cancelable || !canStep(direction)) return;
+        const next = makeWheel(direction, t, px, pixel, pixel);
+        wheel = next;
+        next.timer = window.setTimeout(() => finishWheel(next), next.peek);
+        event.preventDefault();
+        return;
+      }
+      if (!wheel.pass && wheel.done && wheel.committed > 0 && wheel.direction !== direction && px <= 65
+          && t - wheel.first >= 105 && (sinceLast >= 72 || (reversal?.direction === direction && t - reversal.last <= 72))) {
+        if (!canStep(direction)) return;
+        // A coherent new weak reversal is different from one sign-flipped tail sample.
+        if (reversal && reversal.direction === direction && t - reversal.last <= 72) {
+          collect(reversal, px, true, t);
+          reversal.last = t;
+          if (hasIntent(reversal) && reversal.samples >= 2) {
+            window.clearTimeout(wheel.timer);
+            const next = reversal;
+            reversal = null;
+            wheel = next;
+            finishWheel(next, event);
+            if (!next.pass && event.cancelable) event.preventDefault();
+            return;
+          }
+        } else reversal = makeWheel(direction, t, px, pixel, true);
+        if (event.cancelable) event.preventDefault();
+        return;
+      }
+
       wheel.last = t;
-      if (!wheel.pass && wheel.direction === direction) {
-        if (px < wheel.lastMagnitude) wheel.fadingEvents++;
-        else if (px > wheel.lastMagnitude + 2) wheel.fadingEvents = 0;
-        wheel.lastMagnitude = px;
-        if (!wheel.done && t - wheel.first >= wheel.peek) finishWheel(wheel, event);
-        if (!wheel.done) {
-          wheel.sum += px;
-          wheel.peak = Math.max(wheel.peak, px);
-          if (wheelSteps(wheel) === 3) finishWheel(wheel, event);
-        } else if (!wheel.pass && wheel.committed === 0) {
-          wheel.sum += px;
-          wheel.done = false;
-          if (wheel.sum >= 8) finishWheel(wheel, event);
-          else wheel.done = true;
-        } else if (!wheel.pass && !wheel.promoted && wheel.committed < 3 && t - wheel.first <= 195
-          && px >= Math.max(90, 0.77 * wheel.peak)) {
-          // A second comparable, full mouse notch can disambiguate a strong impulse
-          // after the normal response, without treating a falling trackpad tail as intent.
-          wheel.sum += px;
-          wheel.peak = Math.max(wheel.peak, px);
-          const targetSteps = wheelSteps(wheel);
-          if (targetSteps > wheel.committed) {
-            wheel.committed = targetSteps;
-            wheel.promoted = true;
-            wheel.pass = !step(wheel.direction, targetSteps, event, wheel.sum, wheel.startIndex, wheel.wasStarted);
+      if (wheel.direction === direction) {
+        reversal = null;
+        if (!wheel.pass) {
+          const previousPeak = wheel.peak;
+          if (!wheel.done && t - wheel.first >= wheel.peek) finishWheel(wheel, event);
+          if (!wheel.pass) {
+            collect(wheel, px, precise, t);
+            if (wheel.precise) precisionUntil = t + 620;
+            if (!wheel.done) {
+              if ((wheel.precise && hasIntent(wheel) && wheel.samples >= 2 && (wheel.peak >= 9 || wheel.sum >= 12))
+                || (wheel.coarsePairs >= 2 && wheelSteps(wheel) === 3)) finishWheel(wheel, event);
+            } else if (wheel.committed === 0 && hasIntent(wheel)) {
+              wheel.done = false;
+              finishWheel(wheel, event);
+            } else if (!wheel.promoted && wheel.committed > 0 && wheel.committed < 3 && t - wheel.first <= 195
+              && !wheel.precise && px >= Math.max(90, 0.77 * previousPeak)) {
+              const targetSteps = wheelSteps(wheel);
+              if (targetSteps > wheel.committed) {
+                wheel.committed = targetSteps;
+                wheel.promoted = true;
+                wheel.pass = !step(wheel.direction, targetSteps, event, wheel.sum, wheel.startIndex, wheel.wasStarted);
+              }
+            }
           }
         }
       }
       if (!wheel.pass && event.cancelable) event.preventDefault();
       return;
     }
+
     cancelWheel();
     if (!event.cancelable || !canStep(direction)) return;
-    const group: WheelBurst = {
-      direction, first: t, last: t, startIndex: active, wasStarted: started, peek: px >= 85 && px < 205 ? 96 : 78,
-      sum: px, peak: px, lastMagnitude: px, fadingEvents: 0, committed: 0, promoted: false, done: false, pass: false, timer: 0,
-    };
+    const group = makeWheel(direction, t, px, pixel, precise);
     wheel = group;
-    // A short capture window separates ordinary trackpad deltas from a solid wheel spin.
-    if (wheelSteps(group) === 3) finishWheel(group, event);
-    else group.timer = window.setTimeout(() => finishWheel(group), group.peek);
-    if (!group.pass) event.preventDefault();
+    // Wait for a trackpad's second/third sample before treating a large peak as a mouse spin.
+    group.timer = window.setTimeout(() => finishWheel(group), group.peek);
+    event.preventDefault();
   }, { passive: false });
 
+
   stage.addEventListener("touchstart", (event) => {
-    if (event.touches.length !== 1 || !available()) { swipe = null; return; }
+    if (event.touches.length !== 1 || !available(1)) { swipe = null; return; }
     const finger = event.changedTouches[0];
     swipe = { id: finger.identifier, x: finger.clientX, y: finger.clientY, lastY: finger.clientY, direction: 0, pass: false };
   }, { passive: true });
@@ -360,7 +458,7 @@ function setup(story: HTMLElement) {
       const dx = Math.abs(finger.clientX - swipe.x);
       const dy = swipe.y - finger.clientY;
       if (Math.max(dx, Math.abs(dy)) < 4) return;
-      if (dx >= Math.abs(dy) || !canStep(Math.sign(dy))) { swipe.pass = true; return; }
+      if (dx >= Math.abs(dy) || !available(Math.sign(dy)) || !canStep(Math.sign(dy))) { swipe.pass = true; return; }
       swipe.direction = Math.sign(dy);
     }
     if (event.cancelable) event.preventDefault();
@@ -370,7 +468,7 @@ function setup(story: HTMLElement) {
   stage.addEventListener("touchend", () => {
     const gesture = swipe;
     swipe = null;
-    if (!gesture || gesture.pass || !gesture.direction || !available()) return;
+    if (!gesture || gesture.pass || !gesture.direction || !available(gesture.direction)) return;
     if ((gesture.y - gesture.lastY) * gesture.direction >= 22) {
       cancelWheel();
       step(gesture.direction, 1);
@@ -418,13 +516,33 @@ function setup(story: HTMLElement) {
     const atTop = aligned();
     if (atTop && !wasAligned) reenterAt = performance.now() + 140;
     wasAligned = atTop;
-    if (!onScreen() || document.visibilityState === "hidden") {
+    if (!onScreen() || (document.visibilityState === "hidden" && !video?.loop)) {
       cancelWheel();
       swipe = null;
       discardVideo();
       releaseHeld(true);
       setState(staticMode() ? "static" : started ? "fallback" : "poster");
     }
+  }
+
+  function visibilityChanged() {
+    const node = video;
+    if (node?.loop && document.visibilityState === "hidden") {
+      cancelWheel();
+      swipe = null;
+      resumeLoop ||= !node.paused;
+      node.pause();
+      return;
+    }
+    if (node?.loop && resumeLoop && onScreen() && !staticMode()) {
+      resumeLoop = false;
+      void node.play().catch(() => {
+        if (node !== video) return;
+        discardVideo();
+        setState("fallback");
+      });
+    }
+    refreshVisibility();
   }
 
   function queueVisibility() {
@@ -444,7 +562,7 @@ function setup(story: HTMLElement) {
   window.addEventListener("scroll", queueVisibility, { passive: true });
   window.addEventListener("resize", queueVisibility, { passive: true });
   window.addEventListener("pageshow", queueVisibility);
-  document.addEventListener("visibilitychange", queueVisibility);
+  document.addEventListener("visibilitychange", visibilityChanged);
   motion.addEventListener("change", applyPreferences);
   portrait.addEventListener("change", () => {
     if (!video) return;
