@@ -44,6 +44,7 @@ export const chapters = [
 ] as const;
 
 export function mediaPath(key: string, mobile: boolean, type: "mp4" | "jpg") {
-  const versionedBase = key === "transport" ? "/media/lemark/v11" : mediaBase;
+  const versionedBase = key === "factory" ? "/media/lemark/v12"
+    : key === "transport" ? "/media/lemark/v11" : mediaBase;
   return versionedBase + "/" + key + "-" + (mobile ? "mobile" : "desktop") + "." + type;
 }

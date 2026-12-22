@@ -4,7 +4,7 @@ import original from "../src/content/original-home.json";
 import { chapters, mediaPath } from "../src/hero/chapters";
 import { heroHtml } from "../src/hero/markup";
 
-const story = (page: Page) => page.locator(".lm-story-v11");
+const story = (page: Page) => page.locator(".lm-story-v12");
 const video = (page: Page) => story(page).locator("video");
 const choices = (page: Page) => story(page).locator(".lm-story__index > a");
 const cta = (page: Page) => story(page).locator(".lm-story__cta");
@@ -35,7 +35,7 @@ async function ready(page: Page) {
 function requests(page: Page) {
   const net: string[] = [];
   page.on("request", (r) => {
-    if (/\/media\/lemark\/v(?:9|11)\/[^/]+\.mp4$/.test(r.url())) net.push(new URL(r.url()).pathname);
+    if (/\/media\/lemark\/v(?:9|11|12)\/[^/]+\.mp4$/.test(r.url())) net.push(new URL(r.url()).pathname);
   });
   return () => [...new Set(net)];
 }
@@ -75,13 +75,13 @@ async function mediaReady(page: Page, i: number, mobile: boolean) {
     muted: v.muted, inline: v.playsInline, paused: v.paused, ready: v.readyState,
     width: v.videoWidth, height: v.videoHeight, duration: v.duration, loop: v.loop,
   }));
-  expect(props).toMatchObject({ muted: true, inline: true, loop: chapters[i].key === "transport" });
+  expect(props).toMatchObject({ muted: true, inline: true, loop: chapters[i].key === "factory" || chapters[i].key === "transport" });
   expect(props.ready).toBeGreaterThanOrEqual(2);
   expect(props.duration).toBeGreaterThan(2);
   expect(mobile ? props.height > props.width : props.width > props.height).toBeTruthy();
 }
 
-test("first real gesture plays factory once, then a later gesture advances even before the clip ends", async ({ page }, info) => {
+test("first real gesture starts factory playback, then a later gesture advances even before the clip ends", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const assetPaths = requests(page);
   const errors: string[] = [];
@@ -111,19 +111,19 @@ test("first real gesture plays factory once, then a later gesture advances even 
   expect(errors).toEqual([]);
 });
 
-test("factory completes from ordinary playback without automatic chapter advance or loop", async ({ page }, info) => {
+test("furniture completes from ordinary playback without automatic chapter advance or loop", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const assetPaths = requests(page);
   await ready(page);
-  await movement(page, mobile);
-  await mediaReady(page, 0, mobile);
+  await clickChoice(page, mobile, 1);
+  await mediaReady(page, 1, mobile);
   await phase(page, "ended");
   await page.waitForTimeout(275);
-  await chapter(page, 0);
+  await chapter(page, 1);
   const result = await video(page).evaluate((el: HTMLVideoElement) => ({ loop: el.loop, ended: el.ended, at: el.currentTime, duration: el.duration }));
   expect(result).toMatchObject({ loop: false, ended: true });
   expect(result.at).toBeCloseTo(result.duration, 1);
-  expect(assetPaths()).toEqual([mediaPath("factory", mobile, "mp4")]);
+  expect(assetPaths()).toEqual([mediaPath("furniture", mobile, "mp4")]);
 });
 
 test("desktop wheel distinguishes a gentle trackpad, strong impulses and a fast series", async ({ page }, info) => {
@@ -263,7 +263,7 @@ test("a slow cross-dissolve holds the decoded previous frame before the target a
 test("failed video remains a poster, reduced motion and low-data stay native and never request an MP4", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const net = requests(page);
-  await page.route("**/media/lemark/{v9,v11}/*.mp4", (route) => route.abort());
+  await page.route("**/media/lemark/{v9,v11,v12}/*.mp4", (route) => route.abort());
   await ready(page);
   await movement(page, mobile);
   await phase(page, "fallback");
@@ -290,7 +290,7 @@ test("exact original page outside the new hero, legacy menu and local form untou
   expect(response.ok()).toBeTruthy();
   expect(html.replace(heroHtml, "<!--LEMARK_HERO-->")
     .replace('href="/hero-v10.css"', 'href="/hero-v3.css"')
-    .replace('src="/hero-v11.js"', 'src="/hero-v3.js"')).toBe(original.html);
+    .replace('src="/hero-v12.js"', 'src="/hero-v3.js"')).toBe(original.html);
   await ready(page);
   const reference = load(original.html);
   for (const selector of [".composition", ".about", ".advantages", ".factory", ".partners", ".contacts-2", ".text-section", "footer"]) {
@@ -377,7 +377,7 @@ test("precise trackpad: tiny entry, sharp near-diagonal, accelerated and mixed r
   await atTop(page);
 });
 
-test("only transport loops continuously, keeping the same cue and respecting visibility and page exit", async ({ page }, info) => {
+test("transport still loops continuously, keeping the same cue and respecting visibility and page exit", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const assetPaths = requests(page);
   await ready(page);
@@ -433,11 +433,16 @@ test("only transport loops continuously, keeping the same cue and respecting vis
   await expect(video(page)).toHaveCount(0);
 });
 
-test("static transport remains a poster, even when selected directly", async ({ page }, info) => {
+test("static factory and transport stay posters without playback", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const assetPaths = requests(page);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await ready(page);
+  await expect.poll(() => story(page).locator(".lm-story__poster--current img").last()
+    .evaluate((img: HTMLImageElement) => img.currentSrc)).toContain(mediaPath("factory", mobile, "jpg"));
+  await clickChoice(page, mobile, 0);
+  await phase(page, "static");
+  await expect(video(page)).toHaveCount(0);
   await clickChoice(page, mobile, 5);
   await chapter(page, 5);
   await phase(page, "static");
@@ -445,4 +450,64 @@ test("static transport remains a poster, even when selected directly", async ({ 
     .evaluate((img: HTMLImageElement) => img.currentSrc)).toContain(mediaPath("transport", mobile, "jpg"));
   await expect(video(page)).toHaveCount(0);
   expect(assetPaths()).toEqual([]);
+});
+
+test("the first real gesture starts a repeating factory approach, then the next gesture leaves it", async ({ page }, info) => {
+  const mobile = info.project.name.includes("mobile");
+  const assetPaths = requests(page);
+  await ready(page);
+  await phase(page, "poster");
+  await expect(video(page)).toHaveCount(0);
+  expect(assetPaths()).toEqual([]);
+  await expect.poll(() => story(page).locator(".lm-story__poster--current img").evaluate((img: HTMLImageElement) => img.currentSrc))
+    .toContain(mediaPath("factory", mobile, "jpg"));
+
+  await movement(page, mobile);
+  await mediaReady(page, 0, mobile);
+  await phase(page, "playing");
+  const hint = story(page).locator(".lm-story__hint");
+  const cue = mobile ? "Смахните для следующей главы" : "Прокрутите для следующей главы";
+  await expect(hint).toHaveText(cue);
+  await video(page).evaluate((node: HTMLVideoElement) => {
+    const probe = { node, previous: node.currentTime, wraps: 0, ended: 0 };
+    Object.assign(window, { lemarkFactoryProbe: probe });
+    node.addEventListener("timeupdate", () => {
+      if (probe.previous - node.currentTime > 2) probe.wraps++;
+      probe.previous = node.currentTime;
+    });
+    node.addEventListener("ended", () => { probe.ended++; });
+  });
+  const result = () => page.evaluate(() => {
+    const p = (window as unknown as { lemarkFactoryProbe: { node: HTMLVideoElement; wraps: number; ended: number } }).lemarkFactoryProbe;
+    return {
+      wraps: p.wraps, ended: p.ended, same: document.querySelector(".lm-story__video") === p.node,
+      paused: p.node.paused, enabled: p.node.loop, duration: p.node.duration,
+    };
+  });
+  await expect.poll(async () => (await result()).wraps, { timeout: 22_000 }).toBeGreaterThanOrEqual(2);
+  expect(await result()).toMatchObject({ ended: 0, same: true, paused: false, enabled: true });
+  expect((await result()).duration).toBeCloseTo(6.72, 2);
+  await chapter(page, 0);
+  await expect(hint).toHaveText(cue);
+  await atTop(page);
+  expect(assetPaths()).toEqual([mediaPath("factory", mobile, "mp4")]);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(await result()).toMatchObject({ paused: true, same: true });
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, "visibilityState");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(async () => (await result()).paused).toBeFalsy();
+
+  await movement(page, mobile);
+  await mediaReady(page, 1, mobile);
+  expect((await result()).same).toBe(false);
+  expect(assetPaths()).toEqual([mediaPath("factory", mobile, "mp4"), mediaPath("furniture", mobile, "mp4")]);
+  await story(page).locator(".lm-story__skip").click();
+  await expect(page.locator("main > .section-m").first()).toBeFocused();
+  await expect(video(page)).toHaveCount(0);
 });

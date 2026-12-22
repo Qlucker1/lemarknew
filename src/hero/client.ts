@@ -1,6 +1,6 @@
 import { chapters, mediaPath, mobileMedia } from "./chapters";
 
-const root = document.querySelector<HTMLElement>(".lm-story-v11");
+const root = document.querySelector<HTMLElement>(".lm-story-v12");
 if (root) setup(root);
 
 type WheelBurst = {
@@ -219,7 +219,7 @@ function setup(story: HTMLElement) {
     node.className = "lm-story__video";
     node.dataset.chapter = chapter.key;
     node.muted = node.defaultMuted = node.playsInline = true;
-    node.loop = chapter.key === "transport";
+    node.loop = chapter.key === "factory" || chapter.key === "transport";
     node.preload = "auto";
     node.tabIndex = -1;
     node.setAttribute("aria-hidden", "true");
