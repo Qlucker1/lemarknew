@@ -4,7 +4,7 @@ const intro = chapters[0];
 const number = (index: number) => String(index + 1).padStart(2, "0");
 
 export const heroHtml = /* html */ ''
-  + '<section class="lm-story lm-story-v9" data-version="9" aria-label="LEMARK: материал и сферы применения">'
+  + '<section class="lm-story lm-story-v10" data-version="10" aria-label="LEMARK: материал и сферы применения">'
   + '<div class="lm-story__stage"><div class="lm-story__media" aria-hidden="true">'
   + '<picture class="lm-story__poster lm-story__poster--current">'
   + '<source media="' + mobileMedia + '" srcset="' + mediaPath(intro.key, true, "jpg") + '">'
@@ -16,6 +16,7 @@ export const heroHtml = /* html */ ''
   + '<p class="lm-story__note">Съёмка завода</p>'
   + '<div class="lm-story__controls"><div class="lm-story__actions"><a class="lm-story__cta" href="' + intro.href + '">'
   + '<span>' + intro.cta + '</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 19 18.5 5.5M7 5h12v12"/></svg></a>'
+  + '<span class="lm-story__hint" hidden>Прокрутите, чтобы запустить</span>'
   + '<button class="lm-story__skip" type="button"><span>Далее о Lemark</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v17M6 14l6 6 6-6"/></svg></button></div>'
   + '<nav class="lm-story__index" aria-label="Выберите главу или отрасль">'
   + chapters.map((chapter, i) => '<a href="' + chapter.href + '" data-index="' + i + '" aria-label="' + number(i) + '. ' + chapter.long + '"' + (i === 0 ? ' aria-current="step"' : '') + '><b aria-hidden="true">' + number(i) + '</b><span>'
