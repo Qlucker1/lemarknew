@@ -1,194 +1,229 @@
-import { expect, test, type Page } from '@playwright/test';
-import { load } from 'cheerio';
-import original from '../src/content/original-home.json';
+import { expect, test, type Page } from "@playwright/test";
+import { load } from "cheerio";
+import original from "../src/content/original-home.json";
+import { chapters, mediaPath } from "../src/hero/chapters";
+import { heroHtml } from "../src/hero/markup";
+
+const story = (page: Page) => page.locator(".lm-story-v9");
+const video = (page: Page) => story(page).locator("video");
+const choices = (page: Page) => story(page).locator(".lm-story__index > a");
+const cta = (page: Page) => story(page).locator(".lm-story__cta");
+
+test.beforeEach(async ({ page, baseURL }, info) => {
+  // Check preserved UI but never send analytics, test leads, or external requests.
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    return url.origin === baseURL && route.request().method() === "GET" ? route.continue() : route.abort();
+  });
+  await page.addInitScript((firstVisit) => {
+    if (!firstVisit) sessionStorage.setItem("visited", "true");
+    sessionStorage.setItem("giftPopupClosed", "1");
+    localStorage.setItem("cookies_accepted", "true");
+  }, info.title.startsWith("native wheel"));
+});
 
 async function ready(page: Page) {
-  await page.goto('/', {waitUntil:'domcontentloaded'});
-  await expect(page.locator('.lm-story')).toHaveAttribute('data-ready','true');
-  await page.waitForTimeout(3200);
-  const cookies = page.locator('#cookies_accept_button');
-  const cookieBox = await cookies.boundingBox();
-  if (cookieBox && cookieBox.y >= 0 && cookieBox.y < page.viewportSize()!.height) await cookies.click();
-  await page.waitForTimeout(500);
-  const popup = page.locator('.gbp-float__close');
-  if (await popup.isVisible()) await popup.click();
-}
-async function progress(page: Page, value: number) {
-  await page.locator('.lm-story').evaluate((el, p) => {
-    const stage = el.querySelector('.lm-story__stage') as HTMLElement;
-    const start = el.getBoundingClientRect().top + scrollY - parseFloat(getComputedStyle(stage).top);
-    window.scrollTo({top:start + ((el as HTMLElement).offsetHeight-stage.offsetHeight)*p,behavior:'instant'});
-  }, value);
-  await page.waitForFunction(p => Math.abs(Number((document.querySelector('.lm-story') as HTMLElement)?.dataset.presentedProgress)-p)<.015,value);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await expect(story(page)).toHaveAttribute("data-ready", "true");
+  await expect(choices(page)).toHaveCount(chapters.length);
+  await expect(page.locator(".preload")).toBeHidden({ timeout: 10_000 });
 }
 
-test('new supplied media, stable chapters, empty pauses, forward and reverse seeking', async ({page},info) => {
-  const errors:string[]=[];
-  page.on('pageerror', e=>errors.push(e.message));
+async function scrollToChapterFraction(page: Page, index: number, fraction: number) {
+  const progress = (index + fraction) / chapters.length;
+  await story(page).evaluate((el, p) => {
+    const stage = el.querySelector(".lm-story__stage") as HTMLElement;
+    const start = el.getBoundingClientRect().top + scrollY - parseFloat(getComputedStyle(stage).top);
+    window.scrollTo({ top: Math.ceil(start + ((el as HTMLElement).offsetHeight - stage.offsetHeight) * p), behavior: "instant" });
+  }, progress);
+  await expect(story(page)).toHaveAttribute("data-active-chapter", chapters[index].key);
+}
+
+async function waitClip(page: Page, chapter: number, portrait: boolean) {
+  await expect(video(page)).toHaveCount(1);
+  await expect(video(page)).toHaveAttribute("src", mediaPath(chapters[chapter].key, portrait, "mp4"));
+  await expect(story(page)).toHaveAttribute("data-video-ready", "true");
+  const props = await video(page).evaluate((v: HTMLVideoElement) => ({
+    muted: v.muted, inline: v.playsInline, paused: v.paused, ready: v.readyState,
+    width: v.videoWidth, height: v.videoHeight, duration: v.duration,
+  }));
+  expect(props).toMatchObject({ muted: true, inline: true, paused: true });
+  expect(props.ready).toBeGreaterThanOrEqual(2);
+  expect(props.duration).toBeGreaterThan(2);
+  expect(portrait ? props.height > props.width : props.width > props.height).toBeTruthy();
+  return props.duration;
+}
+
+test("all six chapters show the right video, text and destination, loading only the active source", async ({ page }, info) => {
+  const mobile = info.project.name.includes("mobile");
+  const net: string[] = [];
+  const errors: string[] = [];
+  page.on("request", (r) => { if (/\/media\/lemark\/v9\/[^/]+\.mp4$/.test(r.url())) net.push(new URL(r.url()).pathname); });
+  page.on("pageerror", (e) => errors.push(e.message));
   await ready(page);
-  const video=page.locator('.lm-story__video');
-  await expect(video).toHaveAttribute('src',info.project.name.includes('mobile')?/v8\/mobile.mp4/:/v8\/desktop.mp4/);
-  await expect.poll(()=>video.evaluate(v=>(v as HTMLVideoElement).duration)).toBeCloseTo(10,0);
-  const tops=[];
-  for (const [p,index] of [[.05,0],[.48,1],[.9,2]]) {
-    await progress(page,p);
-    const chapter=page.locator(`[data-chapter="${index}"]`);
-    expect(await chapter.evaluate(el=>Number(getComputedStyle(el).opacity))).toBeGreaterThan(.98);
-    tops.push((await chapter.locator('h1,h2').boundingBox())!.y);
-    await page.screenshot({path:info.outputPath(`chapter-${index}.png`)});
+  await waitClip(page, 0, mobile);
+  expect([...new Set(net)]).toEqual([mediaPath("factory", mobile, "mp4")]);
+  for (let i = 0; i < chapters.length; i++) {
+    if (i > 0) {
+      if (mobile) await choices(page).nth(i).tap();
+      else await choices(page).nth(i).click();
+      await waitClip(page, i, mobile);
+    }
+    await expect(choices(page).nth(i)).toHaveAttribute("aria-current", "step");
+    await expect(story(page).locator("h1 > span")).toHaveText([...chapters[i].title]);
+    await expect(cta(page)).toHaveAttribute("href", chapters[i].href);
+    if (i === 0 || i === 3 || i === 5) await page.screenshot({ path: info.outputPath("chapter-" + chapters[i].key + ".png") });
   }
-  expect(Math.max(...tops)-Math.min(...tops)).toBeLessThan(2);
-  const end=await video.evaluate(v=>(v as HTMLVideoElement).currentTime);
-  await progress(page,.32);
-  const opacities=await page.locator('[data-chapter]').evaluateAll(els=>els.map(el=>Number(getComputedStyle(el).opacity)));
-  expect(Math.max(...opacities)).toBeLessThan(.01);
-  await page.screenshot({path:info.outputPath('quiet-transition.png')});
-  await progress(page,.1);
-  expect(await video.evaluate(v=>(v as HTMLVideoElement).currentTime)).toBeLessThan(end-5);
+  expect([...new Set(net)].sort()).toEqual(chapters.map((chapter) => mediaPath(chapter.key, mobile, "mp4")).sort());
+  if (errors.length) console.log("Browser page errors:", errors);
   expect(errors).toEqual([]);
 });
 
-test('wheel scrolling eases through intermediate positions and skip exits story',async({page},info)=>{
-  test.skip(info.project.name.includes('mobile'),'native touch momentum remains on mobile');
-  await ready(page);
-  await page.mouse.move(1100,500);
-  await page.mouse.wheel(0,600);
-  const samples=await page.evaluate(async()=>{
-    const values=[];
-    for(let i=0;i<12;i++) {await new Promise(resolve=>setTimeout(resolve,60));values.push(scrollY);}
-    return values;
+test("sticky viewport, forwards and reverse seeking, keeps the actual last frame during a slow cut", async ({ page }, info) => {
+  const mobile = info.project.name.includes("mobile");
+  await page.route("**/media/lemark/v9/furniture-*", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, route.request().url().endsWith(".jpg") ? 400 : 620));
+    return route.continue();
   });
-  expect(new Set(samples.map(Math.round)).size).toBeGreaterThan(5);
-  expect(samples[0]).toBeGreaterThan(0);
-  expect(samples[0]).toBeLessThan(450);
-  expect(Math.max(...samples)-Math.min(...samples)).toBeGreaterThan(20);
-  expect(samples.at(-1)!).toBeGreaterThanOrEqual(samples[0]);
-  await page.locator('.lm-story__skip').click();
-  await page.waitForTimeout(1600);
-  expect(await page.locator('.lm-story').evaluate(el=>el.getBoundingClientRect().bottom)).toBeLessThan(120);
+  await ready(page);
+  const duration = await waitClip(page, 0, mobile);
+  await scrollToChapterFraction(page, 0, 0.81);
+  const time = () => video(page).evaluate((v: HTMLVideoElement) => v.currentTime);
+  await expect.poll(time).toBeGreaterThan(duration * 0.71);
+  await scrollToChapterFraction(page, 0, 0.24);
+  await expect.poll(time).toBeLessThan(duration * 0.36);
+
+  const dimensions = await page.locator(".lm-story__stage").evaluate((el) => ({
+    sticky: getComputedStyle(el).position, top: el.getBoundingClientRect().top,
+    header: document.querySelector("header")!.getBoundingClientRect().bottom,
+  }));
+  expect(dimensions.sticky).toBe("sticky");
+  expect(dimensions.top).toBeCloseTo(dimensions.header, 0);
+
+  await scrollToChapterFraction(page, 0, 0.9);
+  await expect.poll(time).toBeGreaterThan(duration * 0.8);
+  await scrollToChapterFraction(page, 1, 0.12);
+  const outgoing = story(page).locator("canvas.lm-story__held--visible");
+  await expect(outgoing).toBeVisible({ timeout: 300 });
+  expect(await outgoing.evaluate((el: HTMLCanvasElement) => {
+    const ctx = el.getContext("2d")!;
+    const rgba = ctx.getImageData(el.width >> 1, el.height >> 1, 1, 1).data;
+    return rgba[0] + rgba[1] + rgba[2];
+  })).toBeGreaterThan(15);
+  await waitClip(page, 1, mobile);
+  await expect(outgoing).toHaveCount(0);
+  await scrollToChapterFraction(page, 0, 0.69);
+  await waitClip(page, 0, mobile);
+  await expect.poll(time).toBeGreaterThan(duration * 0.57);
+
+  const nav = choices(page);
+  await nav.first().focus();
+  await page.keyboard.press("End");
+  await expect(nav.last()).toHaveAttribute("aria-current", "step");
+  await page.keyboard.press("Home");
+  await expect(nav.first()).toHaveAttribute("aria-current", "step");
+  await page.keyboard.press("ArrowLeft");
+  await expect(nav.last()).toHaveAttribute("aria-current", "step");
+  await story(page).locator(".lm-story__skip").click();
+  await expect(page.locator("main > .section-m").first()).toBeFocused();
+  await expect(page.locator("main > .section-m").first()).toBeInViewport();
+  await expect(video(page)).toHaveCount(0);
 });
 
-test('desktop wheel pause visits every visual stop and aligns text',async({page},info)=>{
-  test.skip(info.project.name.includes('mobile'),'touch stays free-scrolling on mobile');
+test("native wheel or finger freely enters and leaves the story, and can reverse", async ({ page }, info) => {
   await ready(page);
-  await page.mouse.move(1100,500);
-  await page.mouse.wheel(0,180);
-  await page.waitForTimeout(3700);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.40,1);
-  expect(await page.locator('[data-chapter="1"]').evaluate(el=>Number(getComputedStyle(el).opacity))).toBeGreaterThan(.98);
-  await page.mouse.wheel(0,180);
-  await page.waitForTimeout(3700);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.70,1);
-  expect(await page.locator('[data-chapter="2"]').evaluate(el=>Number(getComputedStyle(el).opacity))).toBeGreaterThan(.98);
-  await page.mouse.wheel(0,180);
-  await page.waitForTimeout(3700);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.90,1);
-  expect(await page.locator('[data-chapter="2"]').evaluate(el=>Number(getComputedStyle(el).opacity))).toBeGreaterThan(.98);
-  await page.mouse.wheel(0,-180);
-  await page.waitForTimeout(3700);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.70,1);
+  if (!info.project.name.includes("mobile")) {
+    await page.mouse.move(900, 600);
+    await page.mouse.wheel(0, 550);
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(250);
+    await page.mouse.wheel(0, -800);
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeLessThan(3);
+  } else {
+    const session = await page.context().newCDPSession(page);
+    await session.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    const swipe = async (start: number, direction: number, moves: number) => {
+      await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 175, y: start, id: 0 }] });
+      for (let i = 1; i < moves; i++) {
+        await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 175, y: start + direction * i * 25, id: 0 }] });
+        await page.waitForTimeout(16);
+      }
+      await session.send("Input.dispatchTouchEvent", {type:"touchEnd",touchPoints:[]});
+    };
+    await swipe(600, -1, 15);
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(100);
+    await swipe(180, 1, 21);
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeLessThan(5);
+  }
+  await expect(story(page)).toHaveAttribute("data-active-chapter", "factory");
 });
 
-test('mobile long scroll advances one HERO stop at a time and reverses from the exit edge', async ({page},info) => {
-  test.skip(!info.project.name.includes('mobile'),'mobile-only scroll guard');
+test("real media errors preserve all poster states; deliberate low-data/reduced motion never requests MP4", async ({ page }, info) => {
+  const mobile = info.project.name.includes("mobile");
+  const requested: string[] = [];
+  await page.route("**/media/lemark/v9/*.mp4", (route) => {
+    requested.push(route.request().url());
+    return route.abort();
+  });
   await ready(page);
-  await page.evaluate(() => {
-    const target = document.querySelector('.lm-story')!;
-    const touch = (y:number) => new Touch({identifier:1,target,clientX:200,clientY:y});
-    target.dispatchEvent(new TouchEvent('touchstart',{bubbles:true,cancelable:true,touches:[touch(700)],changedTouches:[touch(700)]}));
-    target.dispatchEvent(new TouchEvent('touchmove',{bubbles:true,cancelable:true,touches:[touch(120)],changedTouches:[touch(120)]}));
-  });
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeGreaterThan(.1);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeLessThan(.4);
-  await page.evaluate(() => {
-    const target = document.querySelector('.lm-story')!;
-    const touch = new Touch({identifier:1,target,clientX:200,clientY:120});
-    target.dispatchEvent(new TouchEvent('touchend',{bubbles:true,cancelable:true,touches:[],changedTouches:[touch]}));
-  });
-  await page.waitForTimeout(1750);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.40,1);
-  expect(await page.locator('[data-chapter="1"]').evaluate(el=>Number(getComputedStyle(el).opacity))).toBeGreaterThan(.98);
-  await page.mouse.move(200,500);
-  await page.mouse.wheel(0,5000);
-  await page.waitForTimeout(1750);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.70,1);
-  await page.mouse.wheel(0,5000);
-  await page.waitForTimeout(1750);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.90,1);
-  await page.mouse.wheel(0,5000);
-  await page.waitForTimeout(1750);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(1,2);
-  await page.evaluate(() => {
-    const target = document.querySelector('.lm-story')!;
-    const touch = (y:number) => new Touch({identifier:2,target,clientX:200,clientY:y});
-    target.dispatchEvent(new TouchEvent('touchstart',{bubbles:true,cancelable:true,touches:[touch(120)],changedTouches:[touch(120)]}));
-    target.dispatchEvent(new TouchEvent('touchmove',{bubbles:true,cancelable:true,touches:[touch(700)],changedTouches:[touch(700)]}));
-    target.dispatchEvent(new TouchEvent('touchend',{bubbles:true,cancelable:true,touches:[],changedTouches:[touch(700)]}));
-  });
-  await page.waitForTimeout(1750);
-  await expect.poll(async()=>Number(await page.locator('.lm-story').getAttribute('data-target-progress'))).toBeCloseTo(.90,1);
-  await page.screenshot({path:info.outputPath('reverse-final-stop.png')});
+  await expect.poll(() => requested.length).toBeGreaterThan(0);
+  await expect(video(page)).toHaveCount(0);
+  await expect(story(page).locator(".lm-story__poster--current img")).toBeVisible();
+  await choices(page).nth(3).click();
+  await expect.poll(() => story(page).locator(".lm-story__poster--current img").last().evaluate((img: HTMLImageElement) => img.currentSrc)).toContain(mediaPath("maf", mobile, "jpg"));
+  await expect(cta(page)).toHaveAttribute("href", chapters[3].href);
+
+  const before = requested.length;
+  if (mobile) await page.addInitScript(() => Object.defineProperty(navigator, "connection", { value: { saveData: true } }));
+  else await page.emulateMedia({ reducedMotion: "reduce" });
+  await ready(page);
+  await expect(story(page)).toHaveClass(/lm-story--static/);
+  await choices(page).nth(5).click();
+  await expect(story(page)).toHaveAttribute("data-active-chapter", "transport");
+  await expect(cta(page)).toHaveAttribute("href", chapters[5].href);
+  await expect(video(page)).toHaveCount(0);
+  expect(requested.length).toBe(before);
 });
 
-test('all original sections, resources, navigation and menu are preserved',async({page},info)=>{
+test("untouched original page, existing menu and consent/form controls", async ({ page, request }) => {
+  const response = await request.get("/");
+  const html = await response.text();
+  expect(response.ok()).toBeTruthy();
+  expect(html.replace(heroHtml, "<!--LEMARK_HERO-->")
+    .replace('href="/hero-v9.css"', 'href="/hero-v3.css"')
+    .replace('src="/hero-v9.js"', 'src="/hero-v3.js"')).toBe(original.html);
+
   await ready(page);
-  const reference=load(original.html);
-  for(const selector of ['.composition','.about','.advantages','.factory','.partners','.contacts-2','.text-section','footer']) {
-    const expected=reference(selector).first().text().replace(/\s+/g,' ').trim();
-    const actual=await page.locator(selector).first().evaluate(el=>el.textContent!.replace(/\s+/g,' ').trim());
+  const reference = load(original.html);
+  for (const selector of [".composition", ".about", ".advantages", ".factory", ".partners", ".contacts-2", ".text-section", "footer"]) {
+    const expected = reference(selector).first().text().replace(/\s+/g, " ").trim();
+    const actual = await page.locator(selector).first().evaluate((el) => el.textContent!.replace(/\s+/g, " ").trim());
     expect(actual).toBe(expected);
   }
-  expect(await page.locator('header').evaluate(el=>getComputedStyle(el).backgroundColor)).toBe('rgb(255, 255, 255)');
-  await expect(page.locator('.header__navigation a').filter({hasText:'Каталог декоров'})).toHaveAttribute('href','https://lemarkllc.ru/katalog-dekorov-hpl/');
-  await page.locator('.header__menu-button').click();
-  await expect(page.locator('.menu')).toHaveClass(/menu_opened/);
-  await page.screenshot({path:info.outputPath('original-menu.png')});
-  await page.locator('.menu__close-button').click();
-  await expect(page.locator('.menu')).not.toHaveClass(/menu_opened/);
-  for (const selector of ['.composition','.about','.factory','.partners','.contacts-2']) {
-    await page.locator(selector).first().evaluate(el=>window.scrollTo({top:el.getBoundingClientRect().top+scrollY-84,behavior:'instant'}));
-    await page.waitForTimeout(1700);
-    const popup=page.locator('.gbp-float__close');
-    if(await popup.isVisible())await popup.click();
-    await page.screenshot({path:info.outputPath(`original-${selector.slice(1)}.png`)});
+  expect(await page.locator("header").evaluate((el) => getComputedStyle(el).backgroundColor)).toBe("rgb(255, 255, 255)");
+  await page.locator(".header__menu-button").click();
+  await expect(page.locator(".menu")).toHaveClass(/menu_opened/);
+  await page.locator(".menu__close-button").click();
+  await expect(page.locator(".menu")).not.toHaveClass(/menu_opened/);
+  await expect(page.locator(".gbp-form [type=submit]")).toBeDisabled();
+});
+
+test("responsive hero keeps titles, chapter navigation and CTA usable in compact and large viewports", async ({ page }, info) => {
+  test.skip(info.project.name.includes("mobile"), "One responsive matrix");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await ready(page);
+  for (const [width, height] of [[320,568],[390,844],[568,320],[667,375],[768,1024],[1024,768],[1440,900],[1920,1080]]) {
+    await page.setViewportSize({ width, height });
+    for (const i of [0, 3, 4, 5]) {
+      await choices(page).nth(i).click();
+      const bounds = await story(page).evaluate((el) => {
+        const get = (s: string) => el.querySelector(s)!.getBoundingClientRect();
+        const c = get(".lm-story__copy");
+        const actions = get(".lm-story__controls");
+        return { copyEnd: c.bottom, controlTop: actions.top, heroWidth: el.clientWidth, viewportWidth: innerWidth };
+      });
+      expect(bounds.copyEnd, "height " + width + "x" + height + ", chapter " + i).toBeLessThan(bounds.controlTop + 1);
+      expect(bounds.heroWidth).toBeLessThanOrEqual(bounds.viewportWidth);
+      await expect(cta(page)).toBeInViewport();
+    }
   }
-});
-
-test('responsive matrix stays within viewport',async({page},info)=>{
-  test.skip(info.project.name.includes('mobile'),'one matrix');
-  await ready(page);
-  for(const [width,height] of [[360,800],[390,844],[430,932],[768,1024],[1024,768],[1280,800],[1440,900],[1920,1080]]) {
-    await page.setViewportSize({width,height});
-    await page.evaluate(()=>window.scrollTo({top:0,behavior:'instant'}));
-    await page.waitForTimeout(250);
-    expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1);
-    await expect(page.locator('.lm-story__cta')).toBeInViewport();
-    await page.screenshot({path:info.outputPath(`viewport-${width}.png`)});
-  }
-});
-
-test('reduced motion and video failure retain a short readable poster',async({page},info)=>{
-  test.skip(info.project.name.includes('mobile'),'one fallback suite');
-  await page.emulateMedia({reducedMotion:'reduce'});
-  await ready(page);
-  await expect(page.locator('.lm-story')).toHaveClass(/lm-story--static/);
-  await expect(page.locator('.lm-story__video')).not.toHaveAttribute('src');
-  await expect(page.locator('.lm-story__chapter').first().locator('h2')).toBeVisible();
-  expect(await page.locator('.lm-story').evaluate(el=>(el as HTMLElement).offsetHeight)).toBeLessThan(900);
-  await page.screenshot({path:info.outputPath('reduced-motion.png')});
-  await page.emulateMedia({reducedMotion:'no-preference'});
-  await page.route('**/media/lemark/v8/desktop.mp4',route=>route.abort());
-  await ready(page);
-  await expect(page.locator('.lm-story')).toHaveClass(/lm-story--static/);
-  await expect(page.locator('.lm-story__poster')).toBeVisible();
-});
-
-test('original form controls validate locally without submitting a lead',async({page},info)=>{
-  test.skip(info.project.name.includes('mobile'),'one form validation suite');
-  await ready(page);
-  const form=page.locator('.gbp-form');
-  await expect(form.locator('[type=submit]')).toBeDisabled();
-  const response=await page.request.post('/assets/components/ajaxform/action.php',{form:{af_action:'invalid-qa-token'}});
-  expect(response.status()).toBe(200);
-  expect((await response.json()).success).toBe(false);
 });
