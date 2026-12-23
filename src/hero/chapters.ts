@@ -2,6 +2,7 @@ export const mediaBase = "/media/lemark/v13";
 export const mobileMedia = "(max-width: 767px) and (orientation: portrait)";
 const site = "https://lemarkllc.ru";
 const catalog = site + "/katalog-dekorov-hpl/";
+const productCatalog = site + "/catalog-tovarov/";
 const applications = site + "/primenenie-hpl/";
 
 export const chapters = [
@@ -9,7 +10,7 @@ export const chapters = [
     key: "factory", short: "Завод", long: "Завод Lemark",
     label: "LEMARK / HPL-ПЛАСТИК", title: ["Большие идеи.", "Тонкие решения."],
     body: "Производство HPL-пластика. От материала к пространству.",
-    cta: "Выбрать декор", href: catalog, tone: "#353b3a",
+    cta: "Выбрать HPL-панель", href: productCatalog, tone: "#353b3a",
   },
   {
     key: "furniture", short: "Мебель", long: "Решения для мебельного производства",
