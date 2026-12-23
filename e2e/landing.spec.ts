@@ -4,7 +4,7 @@ import original from "../src/content/original-home.json";
 import { chapters, mediaPath } from "../src/hero/chapters";
 import { heroHtml } from "../src/hero/markup";
 
-const story = (page: Page) => page.locator(".lm-story-v12");
+const story = (page: Page) => page.locator(".lm-story-v13");
 const video = (page: Page) => story(page).locator("video");
 const choices = (page: Page) => story(page).locator(".lm-story__index > a");
 const cta = (page: Page) => story(page).locator(".lm-story__cta");
@@ -21,7 +21,7 @@ test.beforeEach(async ({ page, baseURL }, info) => {
     if (!firstVisit) sessionStorage.setItem("visited", "true");
     sessionStorage.setItem("giftPopupClosed", "1");
     localStorage.setItem("cookies_accepted", "true");
-  }, info.title.startsWith("first real gesture"));
+  }, info.title.startsWith("cold open"));
 });
 
 async function ready(page: Page) {
@@ -35,7 +35,7 @@ async function ready(page: Page) {
 function requests(page: Page) {
   const net: string[] = [];
   page.on("request", (r) => {
-    if (/\/media\/lemark\/v(?:9|11|12)\/[^/]+\.mp4$/.test(r.url())) net.push(new URL(r.url()).pathname);
+    if (/\/media\/lemark\/v(?:9|11|12|13)\/[^/]+\.mp4$/.test(r.url())) net.push(new URL(r.url()).pathname);
   });
   return () => [...new Set(net)];
 }
@@ -75,22 +75,18 @@ async function mediaReady(page: Page, i: number, mobile: boolean) {
     muted: v.muted, inline: v.playsInline, paused: v.paused, ready: v.readyState,
     width: v.videoWidth, height: v.videoHeight, duration: v.duration, loop: v.loop,
   }));
-  expect(props).toMatchObject({ muted: true, inline: true, loop: chapters[i].key === "factory" || chapters[i].key === "transport" });
+  expect(props).toMatchObject({ muted: true, inline: true, loop: true });
   expect(props.ready).toBeGreaterThanOrEqual(2);
   expect(props.duration).toBeGreaterThan(2);
   expect(mobile ? props.height > props.width : props.width > props.height).toBeTruthy();
 }
 
-test("first real gesture starts factory playback, then a later gesture advances even before the clip ends", async ({ page }, info) => {
+test("cold open automatically starts only the factory; the first real gesture advances before the clip ends", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const assetPaths = requests(page);
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await ready(page);
-  await phase(page, "poster");
-  await expect(video(page)).toHaveCount(0);
-  expect(assetPaths()).toEqual([]);
-  await movement(page, mobile);
   await mediaReady(page, 0, mobile);
   await phase(page, "playing");
   await expect.poll(() => video(page).evaluate((el: HTMLVideoElement) => el.currentTime)).toBeGreaterThan(0.08);
@@ -111,19 +107,70 @@ test("first real gesture starts factory playback, then a later gesture advances 
   expect(errors).toEqual([]);
 });
 
-test("furniture completes from ordinary playback without automatic chapter advance or loop", async ({ page }, info) => {
+// Two real decoder wraps for every middle scene, in the same chapter/element,
+// without synthetic seeks, playback-rate changes or further input.
+for (const i of [1, 2, 3, 4]) {
+  test(chapters[i].key + " plays two native cycles without an end or chapter change", async ({ page }, info) => {
+    const mobile = info.project.name.includes("mobile");
+    const net = requests(page);
+    await ready(page);
+    await mediaReady(page, 0, mobile);
+    await clickChoice(page, mobile, i);
+    await mediaReady(page, i, mobile);
+    await phase(page, "playing");
+    const result = await video(page).evaluate((v: HTMLVideoElement) => new Promise<{
+      wraps: number; ended: number; sameNode: boolean; keptAdvancing: boolean;
+    }>((resolve) => {
+      let previous = v.currentTime, wraps = 0, ended = 0, crossed = false;
+      const watch = () => {
+        if (previous - v.currentTime > v.duration / 2) { wraps++; crossed = true; }
+        else if (crossed && wraps >= 2 && v.currentTime > previous + 0.02) {
+          v.removeEventListener("timeupdate", watch);
+          resolve({ wraps, ended, sameNode: v === document.querySelector(".lm-story__video"), keptAdvancing: !v.paused });
+        }
+        previous = v.currentTime;
+      };
+      v.addEventListener("ended", () => { ended++; });
+      v.addEventListener("timeupdate", watch);
+    }));
+    expect(result).toEqual({ wraps: 2, ended: 0, sameNode: true, keptAdvancing: true });
+    await chapter(page, i);
+    expect(net()).toEqual([mediaPath("factory", mobile, "mp4"), mediaPath(chapters[i].key, mobile, "mp4")]);
+  });
+}
+
+test("visitor pause survives a hidden tab and chapter navigation; resume uses the selected chapter", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
-  const assetPaths = requests(page);
+  const net = requests(page);
   await ready(page);
-  await clickChoice(page, mobile, 1);
-  await mediaReady(page, 1, mobile);
-  await phase(page, "ended");
-  await page.waitForTimeout(275);
-  await chapter(page, 1);
-  const result = await video(page).evaluate((el: HTMLVideoElement) => ({ loop: el.loop, ended: el.ended, at: el.currentTime, duration: el.duration }));
-  expect(result).toMatchObject({ loop: false, ended: true });
-  expect(result.at).toBeCloseTo(result.duration, 1);
-  expect(assetPaths()).toEqual([mediaPath("furniture", mobile, "mp4")]);
+  await mediaReady(page, 0, mobile);
+  const control = story(page).locator(".lm-story__playback");
+  await phase(page, "playing");
+  await expect(control).toHaveAccessibleName("Приостановить видео");
+  await control.focus();
+  await page.keyboard.press("Space");
+  await phase(page, "paused");
+  await expect(control).toHaveAccessibleName("Воспроизвести видео");
+  const pausedTime = await video(page).evaluate((v: HTMLVideoElement) => v.currentTime);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    Reflect.deleteProperty(document, "visibilityState");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(225);
+  expect(await video(page).evaluate((v: HTMLVideoElement) => v.currentTime)).toBeCloseTo(pausedTime, 2);
+  expect(await video(page).evaluate((v: HTMLVideoElement) => v.paused)).toBe(true);
+  await clickChoice(page, mobile, 4);
+  await chapter(page, 4);
+  await phase(page, "paused");
+  await expect(video(page)).toHaveCount(0);
+  expect(net()).toEqual([mediaPath("factory", mobile, "mp4")]);
+  await expect(story(page).locator(".lm-story__poster--current img").last()).toBeVisible();
+  await control.click();
+  await phase(page, "playing");
+  await mediaReady(page, 4, mobile);
+  expect(net()).toEqual([mediaPath("factory", mobile, "mp4"), mediaPath("cleanrooms", mobile, "mp4")]);
 });
 
 test("desktop wheel distinguishes a gentle trackpad, strong impulses and a fast series", async ({ page }, info) => {
@@ -137,19 +184,19 @@ test("desktop wheel distinguishes a gentle trackpad, strong impulses and a fast 
     return trackpad.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 900, y: 600, deltaX: 0, deltaY, pointerType: "mouse" });
   }));
   await trackpad.detach();
-  await mediaReady(page, 0, false);
+  await mediaReady(page, 1, false);
   await atTop(page);
   await page.waitForTimeout(240);
   await page.mouse.wheel(0, 230);
-  await mediaReady(page, 2, false);
-  expect(net()).toEqual([mediaPath("factory", false, "mp4"),mediaPath("construction", false, "mp4")]);
+  await mediaReady(page, 3, false);
+  expect(net()).toEqual(["factory", "furniture", "maf"].map((k) => mediaPath(k, false, "mp4")));
   await page.waitForTimeout(240);
   await page.mouse.wheel(0, -230);
-  await mediaReady(page, 0, false);
+  await mediaReady(page, 1, false);
 
-  // The strong action starts from the initial poster too, not from already playing A.
+  // A fresh page opens on the active factory; the strong action jumps to MAF.
   await ready(page);
-  const before = net().slice();
+  const fastNet = requests(page);
   await page.mouse.move(900, 600);
   const wheel = await page.context().newCDPSession(page);
   await page.evaluate(() => {
@@ -170,7 +217,7 @@ test("desktop wheel distinguishes a gentle trackpad, strong impulses and a fast 
   console.log("Actual wheel timestamps/delta:", observed.map(([time, delta]) => [Math.round(time - observed[0][0]), delta]));
   await mediaReady(page, 3, false);
   await chapter(page, 3);
-  expect(net().filter((x) => !before.includes(x))).toEqual([mediaPath("maf", false, "mp4")]);
+  expect(fastNet().filter((p) => !p.includes("/factory-"))).toEqual([mediaPath("maf", false, "mp4")]);
   await atTop(page);
 
   await ready(page);
@@ -201,14 +248,15 @@ test("direct navigation skips intermediates, continues relative to selection and
   const mobile = info.project.name.includes("mobile");
   const net = requests(page);
   await ready(page);
+  await mediaReady(page, 0, mobile);
   await clickChoice(page, mobile, 3);
   await mediaReady(page, 3, mobile);
-  expect(net()).toEqual([mediaPath("maf", mobile, "mp4")]);
+  expect(net()).toEqual([mediaPath("factory", mobile, "mp4"), mediaPath("maf", mobile, "mp4")]);
   const startTime = await video(page).evaluate((el: HTMLVideoElement) => el.currentTime);
   expect(startTime).toBeLessThan(1.35);
   await movement(page, mobile);
   await mediaReady(page, 4, mobile);
-  expect(net()).toEqual([mediaPath("maf", mobile, "mp4"),mediaPath("cleanrooms", mobile, "mp4")]);
+  expect(net()).toEqual(["factory", "maf", "cleanrooms"].map((k) => mediaPath(k, mobile, "mp4")));
   await clickChoice(page, mobile, 5);
   await mediaReady(page, 5, mobile);
   await movement(page, mobile);
@@ -239,12 +287,11 @@ test("direct navigation skips intermediates, continues relative to selection and
 
 test("a slow cross-dissolve holds the decoded previous frame before the target arrives", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
-  await page.route("**/media/lemark/v9/furniture-*", async (route) => {
+  await page.route("**/media/lemark/v13/furniture-*", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, route.request().url().endsWith(".jpg") ? 520 : 690));
     return route.continue();
   });
   await ready(page);
-  await movement(page, mobile);
   await mediaReady(page, 0, mobile);
   await page.waitForTimeout(325);
   await movement(page, mobile);
@@ -263,14 +310,14 @@ test("a slow cross-dissolve holds the decoded previous frame before the target a
 test("failed video remains a poster, reduced motion and low-data stay native and never request an MP4", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const net = requests(page);
-  await page.route("**/media/lemark/{v9,v11,v12}/*.mp4", (route) => route.abort());
+  await page.route("**/media/lemark/{v9,v11,v12,v13}/*.mp4", (route) => route.abort());
   await ready(page);
-  await movement(page, mobile);
   await phase(page, "fallback");
   await expect(video(page)).toHaveCount(0);
   await expect(story(page).locator(".lm-story__poster--current img").last()).toBeVisible();
   expect(net()).toEqual([mediaPath("factory", mobile, "mp4")]);
 
+  const freshNet = requests(page);
   if (mobile) await page.addInitScript(() => Object.defineProperty(navigator, "connection", { value: { saveData: true } }));
   else await page.emulateMedia({ reducedMotion: "reduce" });
   await ready(page);
@@ -281,7 +328,7 @@ test("failed video remains a poster, reduced motion and low-data stay native and
   await movement(page, mobile);
   await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(25);
   await expect(video(page)).toHaveCount(0);
-  expect(net()).toEqual([mediaPath("factory", mobile, "mp4")]);
+  expect(freshNet()).toEqual([]);
 });
 
 test("exact original page outside the new hero, legacy menu and local form untouched", async ({ page, request }) => {
@@ -289,8 +336,8 @@ test("exact original page outside the new hero, legacy menu and local form untou
   const html = await response.text();
   expect(response.ok()).toBeTruthy();
   expect(html.replace(heroHtml, "<!--LEMARK_HERO-->")
-    .replace('href="/hero-v10.css"', 'href="/hero-v3.css"')
-    .replace('src="/hero-v12.js"', 'src="/hero-v3.js"')).toBe(original.html);
+    .replace('href="/hero-v13.css"', 'href="/hero-v3.css"')
+    .replace('src="/hero-v13.js"', 'src="/hero-v3.js"')).toBe(original.html);
   await ready(page);
   const reference = load(original.html);
   for (const selector of [".composition", ".about", ".advantages", ".factory", ".partners", ".contacts-2", ".text-section", "footer"]) {
@@ -345,26 +392,26 @@ test("precise trackpad: tiny entry, sharp near-diagonal, accelerated and mixed r
   await page.evaluate(() => window.scrollTo({ top: 8, behavior: "instant" }));
   await expect.poll(() => page.evaluate(() => scrollY)).toBe(8);
   await wheelBurst(page, [[0,0,2],[23,0,2],[47,0,2]]);
-  await mediaReady(page, 0, false);
+  await mediaReady(page, 1, false);
   await expect.poll(() => page.evaluate(() => scrollY)).toBe(8);
 
   await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
   await ready(page);
   await wheelBurst(page, [[0,17,12],[18,28,18],[36,4,43],[54,2,97],[72,1,114],[90,0,69],[108,0,36]]);
-  await mediaReady(page, 0, false);
+  await mediaReady(page, 1, false);
   await atTop(page);
 
   await page.waitForTimeout(245);
   // A precision burst crosses legacy aggregate three-step thresholds but stays one chapter.
   const accelerated: Array<[number, number, number]> = [[0,0.3,1.3],[14,0.7,4.7],[29,1,12.4],[44,1.6,27.8],[58,2,58.4],[71,2.1,137.6],[85,1.5,179.1],[101,0.4,94.2],[115,0,45],[132,0,23]];
   await wheelBurst(page, accelerated);
-  await mediaReady(page, 1, false);
+  await mediaReady(page, 2, false);
   await atTop(page);
 
   await page.waitForTimeout(245);
   // A sub-threshold positive prefix does not choose direction over the real reverse.
   await wheelBurst(page, [[0,0,1.4],[17,0,1.8],[34,0,2.6],[51,0,-19],[68,0,-57],[86,0,-114],[103,0,-140],[120,0,-67],[137,0,-30],[155,0,-12],[176,0,-4]]);
-  await mediaReady(page, 0, false);
+  await mediaReady(page, 1, false);
   await atTop(page);
 
   await clickChoice(page, false, 1);
@@ -381,6 +428,7 @@ test("transport still loops continuously, keeping the same cue and respecting vi
   const mobile = info.project.name.includes("mobile");
   const assetPaths = requests(page);
   await ready(page);
+  await mediaReady(page, 0, mobile);
   await clickChoice(page, mobile, 5);
   await mediaReady(page, 5, mobile);
   await phase(page, "playing");
@@ -407,7 +455,7 @@ test("transport still loops continuously, keeping the same cue and respecting vi
   expect(await result()).toMatchObject({ ended: 0, same: true, paused: false, duration: 4.375 });
   await expect(cue).toHaveText(expectedCue);
   await expect(video(page)).toHaveCount(1);
-  expect(assetPaths()).toEqual([mediaPath("transport", mobile, "mp4")]);
+  expect(assetPaths()).toEqual([mediaPath("factory", mobile, "mp4"), mediaPath("transport", mobile, "mp4")]);
 
   // Simulate the document signal (the browser still executes real HTMLMediaElement pause/play).
   await page.evaluate(() => {
@@ -452,17 +500,13 @@ test("static factory and transport stay posters without playback", async ({ page
   expect(assetPaths()).toEqual([]);
 });
 
-test("the first real gesture starts a repeating factory approach, then the next gesture leaves it", async ({ page }, info) => {
+test("an untouched factory naturally wraps twice; the very first gesture leaves it", async ({ page }, info) => {
   const mobile = info.project.name.includes("mobile");
   const assetPaths = requests(page);
   await ready(page);
-  await phase(page, "poster");
-  await expect(video(page)).toHaveCount(0);
-  expect(assetPaths()).toEqual([]);
   await expect.poll(() => story(page).locator(".lm-story__poster--current img").evaluate((img: HTMLImageElement) => img.currentSrc))
     .toContain(mediaPath("factory", mobile, "jpg"));
 
-  await movement(page, mobile);
   await mediaReady(page, 0, mobile);
   await phase(page, "playing");
   const hint = story(page).locator(".lm-story__hint");

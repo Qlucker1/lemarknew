@@ -1,6 +1,6 @@
 import { chapters, mediaPath, mobileMedia } from "./chapters";
 
-const root = document.querySelector<HTMLElement>(".lm-story-v12");
+const root = document.querySelector<HTMLElement>(".lm-story-v13");
 if (root) setup(root);
 
 type WheelBurst = {
@@ -8,7 +8,6 @@ type WheelBurst = {
   first: number;
   last: number;
   startIndex: number;
-  wasStarted: boolean;
   peek: number;
   lastSampleAt: number;
   samples: number;
@@ -38,6 +37,8 @@ function setup(story: HTMLElement) {
   const description = stage.querySelector(".lm-story__description")!;
   const note = stage.querySelector(".lm-story__note")!;
   const hint = stage.querySelector<HTMLElement>(".lm-story__hint")!;
+  const playback = stage.querySelector<HTMLButtonElement>(".lm-story__playback")!;
+  const playbackGlyph = playback.querySelector("path")!;
   const cta = stage.querySelector<HTMLAnchorElement>(".lm-story__cta")!;
   const ctaLabel = cta.querySelector("span")!;
   const index = stage.querySelector<HTMLElement>(".lm-story__index")!;
@@ -54,7 +55,10 @@ function setup(story: HTMLElement) {
   const last = chapters.length - 1;
   const fadeMs = 260;
   let active = 0;
-  let started = false;
+  let introPending = true;
+  let pausedByUser = false;
+  let playRevision = 0;
+  let preloadObserver: MutationObserver | undefined;
   let video: HTMLVideoElement | null = null;
   let resumeLoop = false;
   let poster = media.querySelector<HTMLPictureElement>(".lm-story__poster")!;
@@ -79,23 +83,31 @@ function setup(story: HTMLElement) {
     const delta = story.getBoundingClientRect().top - top();
     return delta > -22 && delta < 14;
   };
+  const preloadClear = () => !preloader?.isConnected || preloader.hidden || preloader.style.display === "none" || getComputedStyle(preloader).display === "none";
   const available = (direction = 0) => !staticMode() && aligned() && (direction > 0 || performance.now() >= reenterAt)
-    && !document.querySelector(".menu_opened")
-    && (!preloader?.isConnected || preloader.hidden || preloader.style.display === "none" || getComputedStyle(preloader).display === "none");
-  const canStep = (direction: number) => !staticMode() && (direction > 0 ? (!started || active < last) : active > 0);
+    && !document.querySelector(".menu_opened") && preloadClear();
+  const canStep = (direction: number) => !staticMode() && (direction > 0 ? active < last : active > 0);
+  const restState = () => staticMode() ? "static" : pausedByUser ? "paused" : introPending ? "poster" : "fallback";
 
-  function setState(next: "poster" | "loading" | "playing" | "ended" | "fallback" | "static") {
+  function setState(next: "poster" | "loading" | "playing" | "paused" | "fallback" | "static") {
     story.dataset.state = next;
-    if (staticMode()) hint.hidden = true;
-    else {
-      hint.hidden = false;
-      const touch = portrait.matches;
-      hint.textContent = !started
-        ? (touch ? "Смахните вверх, чтобы запустить" : "Прокрутите, чтобы запустить")
-        : (active === last
-          ? (touch ? "Смахните вверх, чтобы продолжить" : "Прокрутите, чтобы продолжить")
-          : (touch ? "Смахните для следующей главы" : "Прокрутите для следующей главы"));
-    }
+    const still = staticMode();
+    hint.hidden = playback.hidden = still;
+    if (still) return;
+    const touch = portrait.matches;
+    hint.textContent = active === last
+      ? (touch ? "Смахните вверх, чтобы продолжить" : "Прокрутите, чтобы продолжить")
+      : (touch ? "Смахните для следующей главы" : "Прокрутите для следующей главы");
+    const canPlay = next === "paused" || next === "fallback" || next === "poster";
+    const label = canPlay ? "Воспроизвести видео" : "Приостановить видео";
+    playback.setAttribute("aria-label", label);
+    playback.title = label;
+    playbackGlyph.setAttribute("d", canPlay ? "M9 5.5 18 12l-9 6.5z" : "M9 5v14m6-14v14");
+  }
+
+  function stopInitialAutoplay() {
+    introPending = false;
+    preloadObserver?.disconnect();
   }
 
   function freezeOutgoing() {
@@ -160,6 +172,7 @@ function setup(story: HTMLElement) {
   function discardVideo() {
     delete story.dataset.videoReady;
     resumeLoop = false;
+    playRevision++;
     if (!video) return;
     const previous = video;
     video = null;
@@ -197,8 +210,21 @@ function setup(story: HTMLElement) {
     setPoster(i);
   }
 
-  function playChapter(i: number) {
+  function requestPlayback(node: HTMLVideoElement) {
+    const attempt = ++playRevision;
+    void node.play().catch(() => {
+      if (attempt !== playRevision || node !== video || pausedByUser) return;
+      if (document.visibilityState === "hidden") { resumeLoop = true; return; }
+      discardVideo();
+      releaseHeld();
+      setState("fallback");
+    });
+  }
+
+  function playChapter(i: number, retry = false) {
+    stopInitialAutoplay();
     const same = active === i;
+    if (pausedByUser && same && video) return;
     freezeOutgoing();
     discardVideo();
     renderChapter(i);
@@ -207,10 +233,14 @@ function setup(story: HTMLElement) {
       setState("static");
       return;
     }
-    started = true;
+    if (pausedByUser) {
+      setState("paused");
+      return;
+    }
     const chapter = chapters[i];
     const path = mediaPath(chapter.key, portrait.matches, "mp4");
-    if (failed.has(path) || !onScreen()) {
+    if (retry) failed.delete(path);
+    if (failed.has(path) || !onScreen() || document.visibilityState !== "visible") {
       releaseHeld();
       setState("fallback");
       return;
@@ -219,7 +249,7 @@ function setup(story: HTMLElement) {
     node.className = "lm-story__video";
     node.dataset.chapter = chapter.key;
     node.muted = node.defaultMuted = node.playsInline = true;
-    node.loop = chapter.key === "factory" || chapter.key === "transport";
+    node.loop = true;
     node.preload = "auto";
     node.tabIndex = -1;
     node.setAttribute("aria-hidden", "true");
@@ -232,36 +262,26 @@ function setup(story: HTMLElement) {
       story.dataset.videoReady = "true";
       releaseHeld();
     };
-    const fault = (permanent: boolean) => {
-      if (node !== video) return;
-      if (permanent) failed.add(path);
-      discardVideo();
-      releaseHeld();
-      setState("fallback");
-    };
     node.addEventListener("loadeddata", reveal, { once: true });
     node.addEventListener("playing", () => {
-      if (node === video) {
+      if (node === video && !pausedByUser) {
         reveal();
         setState("playing");
       }
     });
-    node.addEventListener("ended", () => {
-      if (node === video) setState("ended");
+    node.addEventListener("error", () => {
+      if (node !== video) return;
+      failed.add(path);
+      discardVideo();
+      releaseHeld();
+      setState(restState());
     }, { once: true });
-    node.addEventListener("error", () => fault(true), { once: true });
     video = node;
     media.append(node);
     setState("loading");
     node.src = path;
-    // No seeks. A freshly mounted element starts at frame zero and plays once.
-    void node.play().catch(() => {
-      if (node === video && node.loop && document.visibilityState === "hidden") {
-        resumeLoop = true;
-        return;
-      }
-      fault(false);
-    });
+    // No seeks or artificial replays. The active clip starts from frame zero and loops natively.
+    requestPlayback(node);
     // Replaying the same chapter still has its own existing fallback poster.
     if (same && !held) poster.classList.add("lm-story__poster--current");
   }
@@ -272,16 +292,16 @@ function setup(story: HTMLElement) {
     reversal = null;
   }
 
-  function step(direction: number, amount: number, wheelEvent?: WheelEvent, distance = 0, origin = active, hadStarted = started) {
+  function step(direction: number, amount: number, wheelEvent?: WheelEvent, distance = 0, origin = active) {
     if (staticMode()) return false;
-    const next = !hadStarted && origin === 0 && direction > 0 && amount === 1 ? 0 : origin + direction * amount;
+    const next = origin + direction * amount;
     if (next < 0 || next > last) {
       // A vigorous gesture beyond an edge belongs to the page, not another clip.
+      stopInitialAutoplay();
       discardVideo();
       releaseHeld(true);
       renderChapter(next < 0 ? 0 : last);
-      started = next > last;
-      setState(started ? "fallback" : "poster");
+      setState(restState());
       if (!wheelEvent && direction > 0) {
         window.scrollBy({ top: Math.max(44, Math.min(160, distance / 3)), behavior: "instant" });
       }
@@ -333,7 +353,7 @@ function setup(story: HTMLElement) {
 
   function makeWheel(direction: number, t: number, px: number, pixel: boolean, precise: boolean): WheelBurst {
     return {
-      direction, first: t, last: t, lastSampleAt: t, startIndex: active, wasStarted: started, peek: px >= 85 ? 96 : 72,
+      direction, first: t, last: t, lastSampleAt: t, startIndex: active, peek: px >= 85 ? 96 : 72,
       sum: px, peak: px, samples: 1, pixel, precise, priorPrecision: pixel && t < precisionUntil,
       coarsePairs: 0, shapeChanges: 0, lastMagnitude: px, fadingEvents: 0,
       committed: 0, promoted: false, done: false, pass: false, timer: 0,
@@ -347,7 +367,7 @@ function setup(story: HTMLElement) {
     if (!available(burst.direction) || !hasIntent(burst)) return;
     if (burst.precise) precisionUntil = burst.last + 620;
     burst.committed = wheelSteps(burst);
-    burst.pass = !step(burst.direction, burst.committed, event, burst.sum, burst.startIndex, burst.wasStarted);
+    burst.pass = !step(burst.direction, burst.committed, event, burst.sum, burst.startIndex);
   }
 
   stage.addEventListener("wheel", (event) => {
@@ -422,7 +442,7 @@ function setup(story: HTMLElement) {
               if (targetSteps > wheel.committed) {
                 wheel.committed = targetSteps;
                 wheel.promoted = true;
-                wheel.pass = !step(wheel.direction, targetSteps, event, wheel.sum, wheel.startIndex, wheel.wasStarted);
+                wheel.pass = !step(wheel.direction, targetSteps, event, wheel.sum, wheel.startIndex);
               }
             }
           }
@@ -496,13 +516,31 @@ function setup(story: HTMLElement) {
     playChapter(next);
     links[next].focus({ preventScroll: true });
   });
+  playback.addEventListener("click", () => {
+    if (staticMode()) return;
+    cancelWheel();
+    if (video && !pausedByUser) {
+      pausedByUser = true;
+      resumeLoop = false;
+      playRevision++;
+      video.pause();
+      setState("paused");
+    } else {
+      pausedByUser = false;
+      if (video) {
+        setState("loading");
+        requestPlayback(video);
+      } else playChapter(active, true);
+    }
+  });
   skip.addEventListener("click", () => {
     if (!section) return;
     cancelWheel();
     swipe = null;
+    stopInitialAutoplay();
     discardVideo();
     releaseHeld(true);
-    setState(staticMode() ? "static" : "fallback");
+    setState(restState());
     if (!section.hasAttribute("tabindex")) {
       section.tabIndex = -1;
       section.addEventListener("blur", () => section.removeAttribute("tabindex"), { once: true });
@@ -516,33 +554,34 @@ function setup(story: HTMLElement) {
     const atTop = aligned();
     if (atTop && !wasAligned) reenterAt = performance.now() + 140;
     wasAligned = atTop;
-    if (!onScreen() || (document.visibilityState === "hidden" && !video?.loop)) {
+    if (!onScreen()) {
       cancelWheel();
       swipe = null;
       discardVideo();
       releaseHeld(true);
-      setState(staticMode() ? "static" : started ? "fallback" : "poster");
+      setState(restState());
+    } else if (introPending && atTop && preloadClear() && !staticMode() && document.visibilityState === "visible") {
+      playChapter(0);
     }
   }
 
   function visibilityChanged() {
     const node = video;
-    if (node?.loop && document.visibilityState === "hidden") {
+    if (document.visibilityState === "hidden") {
       cancelWheel();
       swipe = null;
-      resumeLoop ||= !node.paused;
-      node.pause();
+      if (node) {
+        resumeLoop = !pausedByUser;
+        playRevision++;
+        node.pause();
+      }
       return;
     }
-    if (node?.loop && resumeLoop && onScreen() && !staticMode()) {
+    if (node && resumeLoop && !pausedByUser && onScreen() && !staticMode()) {
       resumeLoop = false;
-      void node.play().catch(() => {
-        if (node !== video) return;
-        discardVideo();
-        setState("fallback");
-      });
+      requestPlayback(node);
     }
-    refreshVisibility();
+    queueVisibility();
   }
 
   function queueVisibility() {
@@ -557,7 +596,10 @@ function setup(story: HTMLElement) {
       discardVideo();
       releaseHeld(true);
       setState("static");
-    } else if (!video) setState(started ? "fallback" : "poster");
+    } else if (!video) {
+      setState(restState());
+      if (introPending) queueVisibility();
+    }
   }
   window.addEventListener("scroll", queueVisibility, { passive: true });
   window.addEventListener("resize", queueVisibility, { passive: true });
@@ -570,6 +612,10 @@ function setup(story: HTMLElement) {
     queueVisibility();
   });
   connection?.addEventListener?.("change", applyPreferences);
+  if (preloader?.isConnected && !preloadClear()) {
+    preloadObserver = new MutationObserver(queueVisibility);
+    preloadObserver.observe(preloader, { attributes: true, attributeFilter: ["class", "hidden", "style"] });
+  }
   story.dataset.activeChapter = chapters[0].key;
   story.dataset.ready = "true";
   applyPreferences();

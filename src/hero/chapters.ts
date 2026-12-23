@@ -1,4 +1,4 @@
-export const mediaBase = "/media/lemark/v9";
+export const mediaBase = "/media/lemark/v13";
 export const mobileMedia = "(max-width: 767px) and (orientation: portrait)";
 const site = "https://lemarkllc.ru";
 const catalog = site + "/katalog-dekorov-hpl/";
